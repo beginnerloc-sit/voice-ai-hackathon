@@ -556,6 +556,14 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan)
 
 
+@app.middleware("http")
+async def always_fresh(request, call_next):
+    """Browsers must check for a newer page and scripts every time, so nobody runs a stale copy of the app."""
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 @app.get("/api/status")
 async def api_status():
     return room.status()
