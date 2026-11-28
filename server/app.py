@@ -126,6 +126,9 @@ def forget_handled(gate, keep=0):
     gate.handled_at = gate.steps_done
 
 
+HOLD_SECONDS = float(os.environ.get("WAKE_HOLD_SECONDS", "0.7"))   # how long a wake waits to be sure the speaker has finished
+
+
 def empty_stage():
     return {"open": False, "strokes": [], "items": []}
 
@@ -461,6 +464,17 @@ class Meeting:
 
     # ---------- what was said ----------
 
+    async def _keeps_talking(self, key):
+        """A wake is held for a moment: if the same person carries on speaking, the sentence was not finished."""
+        stream, since = self.listeners.get(key), time.time()
+        if stream is None or not hasattr(stream, "talking_since"):
+            return False
+        while time.time() < since + HOLD_SECONDS:
+            if stream.talking_since(since):
+                return True
+            await asyncio.sleep(0.05)
+        return False
+
     async def on_final(self, text, speaker="", key="", typed=False):
         # A sentence cut off by a short pause ("That was-") is held and joined to what that person says next.
         text = (self.fragments.pop(key, "") + " " + text).strip()
@@ -474,16 +488,22 @@ class Meeting:
                 return
             self.heard += 1
             named = (speaker + ": " if speaker else "") + text
-            line = {"id": len(self.lines) + 1, "text": text, "speaker": speaker, "typed": typed, "at": time.time()}
             context = "\n".join(self.heard_lines()[-60:])
-            self.lines.append(line)
-            await self.broadcast({"type": "line", "line": line})
 
             started = time.time()
             before = len(self.gate.token_ids)
             results = await asyncio.to_thread(self.gate.add_utterance, text)
             gate_ms = int((time.time() - started) * 1000)
             wakes = [wake for result in results for wake in result["wakes"] if is_new_high(self.gate, wake)]
+            if wakes and not typed and await self._keeps_talking(key):
+                # They paused mid-sentence and went on. Take the piece back and judge the whole sentence when it ends.
+                forget_handled(self.gate, before)
+                self.fragments[key] = text.rstrip(".?!… ")
+                self.heard -= 1
+                return
+            line = {"id": len(self.lines) + 1, "text": text, "speaker": speaker, "typed": typed, "at": time.time()}
+            self.lines.append(line)
+            await self.broadcast({"type": "line", "line": line})
             if results:
                 await self.broadcast({"type": "scores", "p": [round(value, 3) for value in results[-1]["probabilities"]], "gate_ms": gate_ms})
             if not provider_key():

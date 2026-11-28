@@ -42,6 +42,12 @@ class OpenAIStt:
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=400)
         self.running = False
         self.partials = {}
+        self.speaking = False              # the service hears a voice on this microphone right now
+        self.speech_started_at = 0.0
+
+    def talking_since(self, moment):
+        """True when this person is mid-speech, or started speaking again after `moment`."""
+        return (self.speaking and time.time() - self.speech_started_at < 30) or self.speech_started_at > moment
 
     async def start(self):
         self.socket = await connect(REALTIME_URL + "?intent=transcription", additional_headers=_headers(), max_size=None, open_timeout=15)
@@ -53,7 +59,7 @@ class OpenAIStt:
             "format": {"type": "audio/pcm", "rate": 24000},
             "transcription": transcription,
             "turn_detection": {"type": "server_vad", "threshold": 0.5, "prefix_padding_ms": 300,
-                               "silence_duration_ms": int(float(os.environ.get("STT_PAUSE_SECONDS", "0.6")) * 1000)},
+                               "silence_duration_ms": int(float(os.environ.get("STT_PAUSE_SECONDS", "0.7")) * 1000)},
         }}}}))
         self.running = True
         self.reader = asyncio.create_task(self._read())
@@ -89,6 +95,10 @@ class OpenAIStt:
                     item = message.get("item_id", "")
                     self.partials[item] = self.partials.get(item, "") + (message.get("delta") or "")
                     await self.on_partial(self.partials[item])
+                elif kind == "input_audio_buffer.speech_started":
+                    self.speaking, self.speech_started_at = True, time.time()
+                elif kind == "input_audio_buffer.speech_stopped":
+                    self.speaking = False
                 elif kind == "conversation.item.input_audio_transcription.completed":
                     self.partials.pop(message.get("item_id", ""), None)
                     text = (message.get("transcript") or "").strip()
