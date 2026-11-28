@@ -9,6 +9,7 @@
 # Acting:   the voice agent answers out loud and uses its tools (stage: chart / whiteboard / 3D, calendar, notes, links)
 
 import asyncio
+import re
 import json
 import os
 import struct
@@ -49,6 +50,7 @@ DEFAULT_CONFIG = {
     "responsibilities": [
         {"kind": "lookup", "speak": True, "text": "Notify me when someone asks for a fact, figure or detail that nobody in the meeting knows."},
         {"kind": "show", "speak": True, "text": "Notify me when someone asks for a visual, such as a graph, a sketch or a three-dimensional view."},
+        {"kind": "figures", "speak": False, "text": "Notify me when someone reports results with several figures."},
         {"kind": "schedule", "speak": True, "text": "Notify me when the group is trying to find a time for a future meeting."},
         {"kind": "share", "speak": True, "text": "Notify me when someone asks to see or be sent a document, file or link."},
         {"kind": "decision", "speak": False, "text": "Notify me when a plan is confirmed and settled."},
@@ -127,6 +129,13 @@ def forget_handled(gate, keep=0):
 
 
 HOLD_SECONDS = float(os.environ.get("WAKE_HOLD_SECONDS", "0.7"))   # how long a wake waits to be sure the speaker has finished
+
+
+NUMBER = re.compile(r"\d[\d,.]*|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion)\b", re.I)
+
+
+def count_numbers(text):
+    return len(NUMBER.findall(text))
 
 
 def empty_stage():
@@ -495,6 +504,13 @@ class Meeting:
             results = await asyncio.to_thread(self.gate.add_utterance, text)
             gate_ms = int((time.time() - started) * 1000)
             wakes = [wake for result in results for wake in result["wakes"] if is_new_high(self.gate, wake)]
+            # Charting figures unasked only makes sense when there are figures to compare: at least three, two of them in this line.
+            earlier = self.lines[-1]["text"] if self.lines else ""
+            enough = count_numbers(text) >= 2 and count_numbers(text) + count_numbers(earlier) >= 3
+            raised = len(wakes)
+            wakes = [wake for wake in wakes if enough or self.config["responsibilities"][wake["responsibility_index"]]["kind"] != "figures"]
+            if raised and not wakes:
+                forget_handled(self.gate, before)        # a dismissed wake must not mask the next real one
             if wakes and not typed and await self._keeps_talking(key):
                 # They paused mid-sentence and went on. Take the piece back and judge the whole sentence when it ends.
                 forget_handled(self.gate, before)
