@@ -115,14 +115,15 @@ def is_new_high(gate, wake, margin=0.03):
     return not earlier or wake["probability"] > max(earlier) + margin
 
 
-def forget_handled(gate, keep=0):
+def forget_handled(gate, keep=0, step=None):
     """The agent has dealt with what was just said, so the gate stops looking at it: the next request is judged on
     its own, even if it is of the same kind and comes straight after. Each score history falls back to the level
     it had before the event, so "rise" is measured from there."""
     gate.token_ids = gate.token_ids[:keep]          # everything said before the handled line stays as context
     gate.last_scored_end = len(gate.token_ids)
     for history in gate.history:
-        calm = min(history[-RECENT_STEPS:]) if history else 0.0
+        prior = history[:step] if step is not None else history      # the level before the event, not during it
+        calm = min(prior[-RECENT_STEPS:]) if prior else 0.0
         history.extend([calm] * 4)
     gate.steps_done += 4
     gate.handled_at = gate.steps_done
@@ -501,6 +502,7 @@ class Meeting:
 
             started = time.time()
             before = len(self.gate.token_ids)
+            step_before = self.gate.steps_done
             results = await asyncio.to_thread(self.gate.add_utterance, text)
             gate_ms = int((time.time() - started) * 1000)
             wakes = [wake for result in results for wake in result["wakes"] if is_new_high(self.gate, wake)]
@@ -510,10 +512,10 @@ class Meeting:
             raised = len(wakes)
             wakes = [wake for wake in wakes if enough or self.config["responsibilities"][wake["responsibility_index"]]["kind"] != "figures"]
             if raised and not wakes:
-                forget_handled(self.gate, before)        # a dismissed wake must not mask the next real one
+                forget_handled(self.gate, before, step_before)        # a dismissed wake must not mask the next real one
             if wakes and not typed and await self._keeps_talking(key):
                 # They paused mid-sentence and went on. Take the piece back and judge the whole sentence when it ends.
-                forget_handled(self.gate, before)
+                forget_handled(self.gate, before, step_before)
                 self.fragments[key] = text.rstrip(".?!… ")
                 self.heard -= 1
                 return
@@ -529,7 +531,7 @@ class Meeting:
                     wake = max(wakes, key=lambda item: item["rise"])
                     item = self.config["responsibilities"][wake["responsibility_index"]]
                     await self.broadcast({"type": "wake", "kind": item["kind"], "line": line["id"], "p": round(wake["probability"], 3)})
-                    forget_handled(self.gate, before)
+                    forget_handled(self.gate, before, step_before)
                     await self.agent.engage(item["kind"], named, context, speak=bool(item.get("speak", True)))
                 elif self.agent.in_follow_up:
                     await self.agent.follow_up(named)
