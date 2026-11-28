@@ -10,3 +10,4 @@ protobuf
 tiktoken
 openai
 # torch: pip install torch --index-url https://download.pytorch.org/whl/cu128
+# playwright: only for tools/record_demo.py (pip install playwright && python -m playwright install chromium)

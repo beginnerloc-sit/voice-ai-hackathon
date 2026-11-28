@@ -38,6 +38,11 @@ def _words(text):
     return [word for word in re.findall(r"[a-z0-9]+", text.lower()) if word not in STOP_WORDS and len(word) > 1]
 
 
+def _stems(text):
+    """Words cut to their first four letters, so "spend" finds "spent" and "budgets" finds "budget"."""
+    return {word[:4] for word in _words(text)}
+
+
 class Workspace:
     def __init__(self):
         os.makedirs(DATA, exist_ok=True)
@@ -78,20 +83,24 @@ class Workspace:
     # ---------- tools ----------
 
     def lookup(self, query):
-        wanted = set(_words(query))
+        wanted = _stems(query)
         if not wanted:
             return {"found": False}
         scored = []
-        for name in sorted(os.listdir(WORKSPACE)):
+        memory = os.path.join(DATA, "memory")          # decisions and tasks of earlier meetings
+        files = [os.path.join(WORKSPACE, name) for name in sorted(os.listdir(WORKSPACE))]
+        files += [os.path.join(memory, name) for name in sorted(os.listdir(memory))] if os.path.isdir(memory) else []
+        for path in files:
+            name = os.path.basename(path)
             if not name.lower().endswith((".md", ".txt")):
                 continue
-            with open(os.path.join(WORKSPACE, name), encoding="utf8") as handle:
+            with open(path, encoding="utf8") as handle:
                 text = handle.read()
             for passage in re.split(r"\n\s*\n|\n(?=[-*#])", text):
                 passage = passage.strip()
-                if len(passage) < 8:
-                    continue
-                have = set(_words(passage))
+                if len(passage) < 8 or (passage.startswith("#") and "\n" not in passage):
+                    continue                  # a heading on its own answers nothing
+                have = _stems(passage)
                 overlap = len(wanted & have)
                 if overlap:
                     scored.append((overlap / (len(wanted) ** 0.5 * len(have) ** 0.25), passage, name))
@@ -151,7 +160,12 @@ class Workspace:
     def add_note(self, kind, text, owner=""):
         kind = "action" if str(kind).lower().startswith("a") else "decision"
         notes = _read_json(self.notes_path, [])
-        note = {"id": uuid.uuid4().hex[:8], "kind": kind, "text": str(text)[:240], "owner": str(owner or "")[:40], "at": time.time()}
+        text = str(text).strip()[:240]
+        text = text[:1].upper() + text[1:]
+        same = lambda note: note["kind"] == kind and _stems(note["text"]) == _stems(text)      # already noted, in other words or not
+        if any(same(note) for note in notes):
+            return {"saved": True, "note": None}
+        note = {"id": uuid.uuid4().hex[:8], "kind": kind, "text": text, "owner": str(owner or "")[:40], "at": time.time()}
         notes.append(note)
         _write_json(self.notes_path, notes)
         return {"saved": True, "note": note}
@@ -234,6 +248,8 @@ class Workspace:
             return result, ({"kind": "event", **result["event"]} if result.get("booked") else None)
         if name == "add_note":
             result = self.add_note(parameters.get("kind", "decision"), parameters.get("text", ""), parameters.get("owner", ""))
+            if result["note"] is None:
+                return {"saved": True, "already_noted": True}, None
             return {"saved": True}, {**result["note"], "kind": "note", "note_kind": result["note"]["kind"]}
         if name == "get_notes":
             return self.get_notes(), None

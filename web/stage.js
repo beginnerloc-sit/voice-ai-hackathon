@@ -3,6 +3,13 @@
 const PALETTE = ["#7c9cff", "#5fd0a0", "#f0b35a", "#f07a7a", "#b38cff", "#59c7e0"];
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
+// Everything new on the board is drawn in, never popped in. `t` runs from 0 to 1 over the entry animation.
+export const STILL = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const clamp = (t) => Math.min(Math.max(t, 0), 1);
+const ease = (t) => 1 - Math.pow(1 - clamp(t), 3);                       // fast start, soft landing
+const part = (t, start, length) => ease((t - start) / length);          // one step of a staggered entry
+const overshoot = (t) => { t = clamp(t); const c = 1.6; return 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2); };
+
 function fit(canvas) {
   const scale = devicePixelRatio || 1, width = canvas.clientWidth, height = canvas.clientHeight;
   if (canvas.width !== Math.round(width * scale) || canvas.height !== Math.round(height * scale)) {
@@ -28,7 +35,11 @@ function wrap(context, text, maxWidth) {
   return lines.slice(0, 3);
 }
 
-function box(context, x, y, w, h, label, color) {
+function box(context, x, y, w, h, label, color, p = 1) {
+  if (p <= 0) return;
+  context.save();
+  context.globalAlpha = clamp(p * 1.4);
+  context.translate(x, y); context.scale(0.6 + 0.4 * overshoot(p), 0.6 + 0.4 * overshoot(p)); context.translate(-x, -y);
   context.fillStyle = color + "22";
   context.strokeStyle = color;
   context.lineWidth = 1.6;
@@ -39,9 +50,12 @@ function box(context, x, y, w, h, label, color) {
   context.fillStyle = css("--text");
   const lines = wrap(context, label, w - 16);
   lines.forEach((line, index) => context.fillText(line, x, y + (index - (lines.length - 1) / 2) * 17));
+  context.restore();
 }
 
-function arrow(context, x1, y1, x2, y2) {
+function arrow(context, x1, y1, x2, y2, p = 1) {
+  if (p <= 0) return;
+  x2 = x1 + (x2 - x1) * p; y2 = y1 + (y2 - y1) * p;                     // the line grows towards its target
   const angle = Math.atan2(y2 - y1, x2 - x1);
   context.strokeStyle = context.fillStyle = css("--muted");
   context.lineWidth = 1.4;
@@ -60,12 +74,18 @@ function edge(x1, y1, x2, y2, w, h) {
   return [x1 + dx * t, y1 + dy * t, x2 - dx * t, y2 - dy * t];
 }
 
-function drawDiagram(context, width, height, diagram) {
+function drawDiagram(context, width, height, diagram, t = 1) {
   const nodes = diagram.nodes, count = nodes.length;
+  // Boxes appear one after another; each arrow draws itself towards the box it points at as that box appears.
+  const step = 0.7 / Math.max(count, 1);
+  const shown = (i) => part(t, 0.12 + i * step, 0.3);
+  const drawn = (i) => part(t, 0.05 + i * step, 0.28);
   context.font = "600 15px Inter, Segoe UI, sans-serif";
   context.textAlign = "left"; context.textBaseline = "top";
   context.fillStyle = css("--text");
+  context.globalAlpha = part(t, 0, 0.2);
   if (diagram.title) context.fillText(diagram.title, 20, 16);
+  context.globalAlpha = 1;
   context.font = "13.5px Inter, Segoe UI, sans-serif";
   context.textAlign = "center"; context.textBaseline = "middle";
   const top = 56, areaHeight = height - top - 20;
@@ -75,25 +95,34 @@ function drawDiagram(context, width, height, diagram) {
     w = Math.min(150, width / 4.5);
     const radius = Math.min(width / 2 - w / 2 - 24, areaHeight / 2 - h / 2 - 8);
     nodes.forEach((_, i) => { const a = -Math.PI / 2 + (i / count) * Math.PI * 2; spots.push([width / 2 + radius * Math.cos(a), top + areaHeight / 2 + radius * Math.sin(a)]); });
-    spots.forEach(([x, y], i) => { const [nx, ny] = spots[(i + 1) % count]; arrow(context, ...edge(x, y, nx, ny, w, h)); });
+    spots.forEach(([x, y], i) => { const [nx, ny] = spots[(i + 1) % count]; arrow(context, ...edge(x, y, nx, ny, w, h), drawn(i + 1 === count ? count : i + 1)); });
   } else if (diagram.layout === "tree") {
     const children = count - 1;
     w = Math.min(160, (width - 40) / Math.max(children, 1) - 14);
     spots.push([width / 2, top + areaHeight * 0.22]);
     for (let i = 0; i < children; i++) spots.push([20 + (width - 40) * ((i + 0.5) / children), top + areaHeight * 0.72]);
-    for (let i = 1; i < count; i++) arrow(context, ...edge(spots[0][0], spots[0][1], spots[i][0], spots[i][1], w, h));
+    for (let i = 1; i < count; i++) arrow(context, ...edge(spots[0][0], spots[0][1], spots[i][0], spots[i][1], w, h), drawn(i));
   } else {
     const perRow = count <= 5 ? count : Math.ceil(count / 2), rows = Math.ceil(count / perRow);
     w = Math.min(170, (width - 40) / perRow - 34);
     nodes.forEach((_, i) => { const row = Math.floor(i / perRow), col = i % perRow;
       spots.push([20 + (width - 40) * ((col + 0.5) / perRow), top + areaHeight * ((row + 0.5) / rows)]); });
-    for (let i = 0; i < count - 1; i++) arrow(context, ...edge(spots[i][0], spots[i][1], spots[i + 1][0], spots[i + 1][1], w, h));
+    for (let i = 0; i < count - 1; i++) arrow(context, ...edge(spots[i][0], spots[i][1], spots[i + 1][0], spots[i + 1][1], w, h), drawn(i + 1));
   }
-  nodes.forEach((label, i) => box(context, spots[i][0], spots[i][1], w, h, label, PALETTE[i % PALETTE.length]));
+  nodes.forEach((label, i) => box(context, spots[i][0], spots[i][1], w, h, label, PALETTE[i % PALETTE.length], shown(i)));
+}
+
+// A stroke someone else drew is replayed at drawing speed instead of appearing whole.
+const strokeProgress = (stroke) => (stroke.born && !STILL ? clamp((performance.now() - stroke.born) / stroke.duration) : 1);
+export const strokeDrawing = (stroke) => strokeProgress(stroke) < 1;
+export function replayStroke(stroke) {
+  stroke.born = performance.now();
+  stroke.duration = Math.min(1400, Math.max(250, stroke.points.length * 6));
 }
 
 function drawStroke(context, width, height, stroke) {
-  const points = stroke.points;
+  const all = stroke.points, keep = Math.max(4, Math.ceil((all.length / 2) * strokeProgress(stroke)) * 2);
+  const points = all.length > keep ? all.slice(0, keep) : all;
   if (points.length < 4) return;
   context.strokeStyle = stroke.color;
   context.lineWidth = stroke.width;
@@ -104,9 +133,9 @@ function drawStroke(context, width, height, stroke) {
   context.stroke();
 }
 
-export function renderDiagram(canvas, diagram) {
+export function renderDiagram(canvas, diagram, t = 1) {
   const { context, width, height } = fit(canvas);
-  drawDiagram(context, width, height, diagram);
+  drawDiagram(context, width, height, diagram, STILL ? 1 : t);
 }
 
 export function renderBoard(canvas, stage, live) {
@@ -130,10 +159,15 @@ export function setupBoard(canvas, getColor, onStroke, redraw) {
 const nice = (value) => { const p = Math.pow(10, Math.floor(Math.log10(value || 1))); const f = value / p; return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p; };
 const short = (value) => (Math.abs(value) >= 1000 ? (value / 1000).toFixed(value % 1000 ? 1 : 0) + "k" : +value.toFixed(2) + "");
 
-export function renderChart(canvas, chart) {
+export function renderChart(canvas, chart, t = 1) {
   const { context, width, height } = fit(canvas);
   if (!chart) return;
+  if (STILL) t = 1;
   const text = css("--text"), muted = css("--muted"), line = css("--line");
+  // Frame first (title, legend, grid), then the data grows in: bars rise one by one, a line draws left to right,
+  // a pie sweeps round. Values fade in as each mark lands.
+  const frame = part(t, 0, 0.3);
+  context.globalAlpha = frame;
   context.font = "600 16px Inter, Segoe UI, sans-serif";
   context.fillStyle = text; context.textAlign = "left"; context.textBaseline = "top";
   context.fillText(chart.title || "", 24, 18);
@@ -151,18 +185,22 @@ export function renderChart(canvas, chart) {
     const values = chart.series[0].values.map((v) => Math.max(0, v)), total = values.reduce((a, b) => a + b, 0) || 1;
     const cx = width * 0.38, cy = height / 2 + 14, radius = Math.min(width * 0.28, height * 0.36);
     let angle = -Math.PI / 2;
+    const end = -Math.PI / 2 + Math.PI * 2 * part(t, 0.1, 0.75);
+    context.globalAlpha = 1;
     values.forEach((value, i) => {
-      const sweep = (value / total) * Math.PI * 2;
+      const sweep = Math.min((value / total) * Math.PI * 2, Math.max(0, end - angle));
       context.fillStyle = PALETTE[i % PALETTE.length];
-      context.beginPath(); context.moveTo(cx, cy); context.arc(cx, cy, radius, angle, angle + sweep); context.fill();
-      angle += sweep;
+      if (sweep > 0) { context.beginPath(); context.moveTo(cx, cy); context.arc(cx, cy, radius, angle, angle + sweep); context.fill(); }
+      angle += (value / total) * Math.PI * 2;
     });
     context.textBaseline = "middle";
     chart.labels.forEach((label, i) => {
+      context.globalAlpha = part(t, 0.25 + (i / Math.max(chart.labels.length, 1)) * 0.6, 0.25);
       const y = cy - (chart.labels.length - 1) * 12 + i * 24, x = cx + radius + 40;
       context.fillStyle = PALETTE[i % PALETTE.length]; context.beginPath(); context.arc(x, y, 5, 0, 7); context.fill();
       context.fillStyle = text; context.fillText(`${label}  ${short(values[i])}${unit}  (${Math.round((values[i] / total) * 100)}%)`, x + 12, y);
     });
+    context.globalAlpha = 1;
     return;
   }
   const left = 56, right = width - 24, top = 76, bottom = height - 44;
@@ -178,25 +216,38 @@ export function renderChart(canvas, chart) {
   const band = (right - left) / chart.labels.length;
   context.textAlign = "center"; context.textBaseline = "top";
   chart.labels.forEach((label, i) => { context.fillStyle = muted; context.fillText(label, left + band * (i + 0.5), bottom + 10); });
+  context.globalAlpha = 1;
+  const marks = chart.labels.length * chart.series.length, gap = 0.5 / Math.max(marks, 1);
   chart.series.forEach((series, s) => {
     const color = PALETTE[s % PALETTE.length];
     if (chart.kind === "line") {
-      context.strokeStyle = color; context.lineWidth = 2.5; context.lineJoin = "round";
+      // The pen moves across the points; `reach` is how far along (in points) it has got.
+      const reach = part(t, 0.2 + s * 0.08, 0.65) * (series.values.length - 1);
+      context.strokeStyle = color; context.lineWidth = 2.5; context.lineJoin = context.lineCap = "round";
       context.beginPath();
-      series.values.forEach((value, i) => { const x = left + band * (i + 0.5); i ? context.lineTo(x, y(value)) : context.moveTo(x, y(value)); });
-      context.stroke();
       series.values.forEach((value, i) => {
         const x = left + band * (i + 0.5);
-        context.fillStyle = color; context.beginPath(); context.arc(x, y(value), 4, 0, 7); context.fill();
-        if (chart.series.length === 1) { context.fillStyle = text; context.textBaseline = "bottom"; context.fillText(short(value) + unit, x, y(value) - 8); }
+        if (i === 0) return context.moveTo(x, y(value));
+        if (i - 1 > reach) return;
+        const f = Math.min(1, reach - (i - 1)), px = left + band * (i - 0.5), py = y(series.values[i - 1]);
+        context.lineTo(px + (x - px) * f, py + (y(value) - py) * f);
+      });
+      context.stroke();
+      series.values.forEach((value, i) => {
+        const x = left + band * (i + 0.5), landed = clamp((reach - i + 0.35) / 0.35);
+        if (landed <= 0) return;
+        context.fillStyle = color; context.beginPath(); context.arc(x, y(value), 4 * overshoot(landed), 0, 7); context.fill();
+        if (chart.series.length === 1) { context.globalAlpha = landed; context.fillStyle = text; context.textBaseline = "bottom"; context.fillText(short(value) + unit, x, y(value) - 8); context.globalAlpha = 1; }
       });
     } else {
       const group = band * 0.64, bar = group / chart.series.length;
       series.values.forEach((value, i) => {
-        const x = left + band * i + (band - group) / 2 + bar * s;
+        const grow = part(t, 0.22 + (i * chart.series.length + s) * gap, 0.4);
+        if (grow <= 0) return;
+        const x = left + band * i + (band - group) / 2 + bar * s, shown = value * grow;
         context.fillStyle = color;
-        context.beginPath(); context.roundRect(x + 2, y(Math.max(value, 0)), bar - 4, Math.abs(y(value) - y(0)), 5); context.fill();
-        if (bar > 34) { context.fillStyle = text; context.textBaseline = "bottom"; context.fillText(short(value) + unit, x + bar / 2, y(Math.max(value, 0)) - 5); }
+        context.beginPath(); context.roundRect(x + 2, y(Math.max(shown, 0)), bar - 4, Math.abs(y(shown) - y(0)), 5); context.fill();
+        if (bar > 34) { context.globalAlpha = clamp(grow * 2 - 1); context.fillStyle = text; context.textBaseline = "bottom"; context.fillText(short(value) + unit, x + bar / 2, y(Math.max(shown, 0)) - 5); context.globalAlpha = 1; }
       });
     }
   });
@@ -256,14 +307,18 @@ export async function createModel(container, model) {
   view.centerY = centre.y;
   view.distance = Math.max(3, Math.max(size.x, size.y, size.z) * 2.2);
 
+  const born = performance.now();
   const frame = (now) => {
     if (!view.alive) return;
+    const grown = STILL ? 1 : clamp((now - born) / 900);                // the model grows in while the camera eases closer
+    group.scale.setScalar(Math.max(0.001, overshoot(grown)));
     requestAnimationFrame(frame);
     const w = container.clientWidth, h = container.clientHeight;
     if (!w || !h) return;
     if (element.width !== Math.round(w * renderer.getPixelRatio()) || element.height !== Math.round(h * renderer.getPixelRatio())) { renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix(); }
     if (!view.dragging && now - view.last > 2500) view.yaw += 0.004;        // turn slowly when nobody is steering
-    camera.position.set(view.distance * Math.cos(view.pitch) * Math.sin(view.yaw), view.distance * Math.sin(view.pitch) + view.centerY, view.distance * Math.cos(view.pitch) * Math.cos(view.yaw));
+    const distance = view.distance * (1 + 0.5 * (1 - ease(grown))), yaw = view.yaw - 0.8 * (1 - ease(grown));
+    camera.position.set(distance * Math.cos(view.pitch) * Math.sin(yaw), distance * Math.sin(view.pitch) + view.centerY, distance * Math.cos(view.pitch) * Math.cos(yaw));
     camera.lookAt(0, view.centerY, 0);
     renderer.render(scene, camera);
   };

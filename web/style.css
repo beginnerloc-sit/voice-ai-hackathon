@@ -111,7 +111,8 @@ aside { border-left: 1px solid var(--line); display: flex; flex-direction: colum
 .stack { display: flex; flex-direction: column; gap: 8px; }
 .stack:empty::after { content: "—"; color: var(--faint); }
 .card { background: var(--raised); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; font-size: 14px; }
-.card.fresh { border-color: var(--accent); animation: flash 1.6s ease-out; }
+.card { animation: rise .35s cubic-bezier(.2, .8, .2, 1); }
+.card.fresh { border-color: var(--accent); animation: rise .35s cubic-bezier(.2, .8, .2, 1), flash 1.6s ease-out; }
 .card b { font-weight: 600; display: block; }
 .card span { color: var(--muted); font-size: 12.5px; }
 .card .tag { display: block; font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase; }
@@ -142,3 +143,20 @@ dialog::backdrop { background: rgba(0, 0, 0, .55); backdrop-filter: blur(2px); }
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 22px; }
 
 @media (max-width: 900px) { main { grid-template-columns: 1fr; grid-template-rows: 1fr 40vh; } aside { border-left: 0; border-top: 1px solid var(--line); } }
+
+/* ---------- entrances: nothing on screen should just blink into place ---------- */
+@keyframes fade { from { opacity: 0; } }
+@keyframes stage-in { from { opacity: 0; transform: translateY(12px) scale(.985); } }
+@keyframes panel-in { from { opacity: 0; transform: scale(.95); } }
+#lobby:not([hidden]), #room:not([hidden]) { animation: fade .4s ease-out; }
+#stage:not([hidden]) { animation: stage-in .45s cubic-bezier(.2, .8, .2, 1); transform-origin: 50% 100%; }
+.panel { animation: panel-in .5s cubic-bezier(.2, .8, .2, 1) both; }
+.tile { animation: panel-in .4s cubic-bezier(.2, .8, .2, 1) both; }
+.message { animation: rise .3s ease-out; }
+#talk:not([hidden]), #chat:not([hidden]), #notes:not([hidden]) { animation: fade .22s ease-out; }
+#stageEmpty:not([hidden]) { animation: fade .3s ease-out; }
+.line.woke::before { animation: panel-in .3s ease-out both; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}

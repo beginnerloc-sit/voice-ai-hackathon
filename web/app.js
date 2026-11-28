@@ -1,4 +1,4 @@
-import { renderBoard, renderChart, renderDiagram, createModel, setupBoard } from "/stage.js";
+import { renderBoard, renderChart, renderDiagram, createModel, setupBoard, replayStroke, strokeDrawing, STILL } from "/stage.js";
 
 const $ = (id) => document.getElementById(id);
 const state = {
@@ -31,10 +31,13 @@ function onMessage(message) {
     case "scores": state.history.push(message.p); if (state.history.length > 240) state.history.shift(); return drawPulse();
     case "wake": return document.querySelector(`.line[data-id="${message.line}"]`)?.classList.add("woke");
     case "agent": return setAgent(message);
+    case "agent_stop": stopAgentAudio(); return setAgent({ state: "idle" });
     case "said": return addSaid(message);
     case "chat": return addMessage(message.message, true);
     case "stage": return setStage(message.stage);
-    case "stroke": state.stage.strokes.push(message.stroke); state.stage.open = true; return showStage();
+    case "stroke":
+      if (message.by !== state.me?.id) replayStroke(message.stroke);       // our own stroke is already on screen
+      state.stage.strokes.push(message.stroke); state.stage.open = true; return showStage();
     case "card": return addCard(message.card, true);
     case "ended": return toast("Meeting ended");
     case "error": return toast(message.message, 6000);
@@ -107,7 +110,8 @@ function addTile(id, name, mine) {
   const tile = document.createElement("div");
   tile.className = "tile" + (mine ? " me" : "");
   tile.dataset.id = id;
-  const video = Object.assign(document.createElement("video"), { autoplay: true, playsInline: true, muted: !!mine });
+  // Video only: voices come through the server (see onAudio), which works on networks where browser calls fail.
+  const video = Object.assign(document.createElement("video"), { autoplay: true, playsInline: true, muted: true });
   const avatar = Object.assign(document.createElement("div"), { className: "avatar", textContent: (name[0] || "?").toUpperCase() });
   const label = Object.assign(document.createElement("div"), { className: "label", textContent: mine ? `${name} (you)` : name });
   tile.append(video, avatar, label);
@@ -170,7 +174,7 @@ function addPeer(peer, call) {
   if (state.peers.has(peer.id) || !state.joined) return;
   const { tile, video } = addTile(peer.id, peer.name, false);
   const connection = new RTCPeerConnection(RTC);
-  const entry = { connection, tile, video, polite: !call, making: false };
+  const entry = { connection, tile, video, polite: !call, making: false, voice: peer.voice };
   state.peers.set(peer.id, entry);
   state.local?.getTracks().forEach((track) => connection.addTrack(track, state.local));
   connection.ontrack = (event) => {
@@ -210,13 +214,24 @@ async function startHearing() {
   const source = context.createMediaStreamSource(new MediaStream(state.local.getAudioTracks()));
   const node = new AudioWorkletNode(context, "capture");
   const recent = [];
-  let quietFor = 99;
+  let quietFor = 99, loudFor = 0, bargeSent = false;
   node.port.onmessage = (event) => {
     if (!state.joined || !state.micOn) return;
     const samples = new Int16Array(event.data);
     let sum = 0;
     for (let i = 0; i < samples.length; i += 4) sum += samples[i] * samples[i];
     const level = Math.sqrt(sum / (samples.length / 4)) / 32768;
+    // Turn-taking: talking over the AI stops it at once. Its own voice leaking from the speakers into this mic
+    // must not count, so the echo is measured while it talks and only speech clearly above it is an interruption.
+    const cue = cueLevelNow();
+    if (cue > 0.004) {
+      if (level > Math.max(BARGE_FLOOR, cue * echo.ratio * 2.5)) {
+        if (++loudFor >= BARGE_CHUNKS && !bargeSent) { bargeSent = true; stopAgentAudio(); send({ type: "barge_in" }); }
+      } else {
+        loudFor = 0;
+        echo.ratio = 0.9 * echo.ratio + 0.1 * Math.min(1, level / cue);       // learn how loud the echo is
+      }
+    } else { loudFor = 0; bargeSent = false; }
     const speaking = level > 0.012;
     quietFor = speaking ? 0 : quietFor + 1;
     document.querySelector(".tile.me")?.classList.toggle("speaking", quietFor < 4);
@@ -232,7 +247,22 @@ async function startHearing() {
 // ---------- audio out: the AI's voice (and recordings) ----------
 
 let audio = null;
-const playhead = { 1: 0, 2: 0 };
+const BARGE_FLOOR = 0.03, BARGE_CHUNKS = 3;      // an interruption: louder than this (and the echo) for 0.3 s
+const echo = { ratio: 0.3 };                       // how much of the AI's voice comes back into this mic
+let agentChunks = [];                              // the AI's queued audio: { node, start, end, level }
+function cueLevelNow() {
+  if (!audio) return 0;
+  const now = audio.currentTime;
+  agentChunks = agentChunks.filter((chunk) => chunk.end > now - 0.2);
+  return agentChunks.find((chunk) => chunk.start <= now && now < chunk.end)?.level ?? 0;
+}
+function stopAgentAudio() {
+  for (const chunk of agentChunks) { try { chunk.node.stop(); } catch {} }
+  agentChunks = [];
+  playhead[2] = 0;
+}
+const playhead = {};            // audio tag -> when its queued sound ends: 1 recording, 2 the AI, 10+ each person
+const VOICE_FIRST = 10;
 function audioContext() {
   audio ??= new AudioContext({ latencyHint: "interactive" });
   if (audio.state === "suspended") audio.resume();
@@ -247,9 +277,23 @@ function onAudio(buffer) {
   for (let i = 0; i < samples.length; i++) channel[i] = samples[i] / 32768;
   const node = audio.createBufferSource();
   node.buffer = data; node.connect(audio.destination);
-  const start = Math.max(audio.currentTime + 0.03, playhead[tag]);
+  // People's voices get a little more buffer, so network jitter doesn't chop them up.
+  const start = Math.max(audio.currentTime + (tag >= VOICE_FIRST ? 0.12 : 0.03), playhead[tag] ?? 0);
   node.start(start);
   playhead[tag] = start + data.duration;
+  if (tag === 2) {
+    let sum = 0;
+    for (let i = 0; i < channel.length; i += 4) sum += channel[i] * channel[i];
+    agentChunks.push({ node, start, end: start + data.duration, level: Math.sqrt(sum / (channel.length / 4)) });
+  }
+  if (tag >= VOICE_FIRST) showTalking(tag, start + data.duration - audio.currentTime);
+}
+function showTalking(voice, seconds) {
+  const entry = [...state.peers.values()].find((peer) => peer.voice === voice);
+  if (!entry) return;
+  entry.tile.classList.add("speaking");
+  clearTimeout(entry.quietTimer);
+  entry.quietTimer = setTimeout(() => entry.tile.classList.remove("speaking"), seconds * 1000 + 200);
 }
 
 // ---------- transcript, chat, notes ----------
@@ -325,7 +369,7 @@ function makePanel(item) {
   const close = document.createElement("button");
   close.className = "panel-close"; close.textContent = "\u00d7"; close.title = "Remove"; close.setAttribute("aria-label", "Remove");
   close.onclick = () => send({ type: "stage", action: "remove", id: item.id });
-  const panel = { element, item, model: null };
+  const panel = { element, item, model: null, born: performance.now() };
   if (item.kind === "model") {
     const holder = document.createElement("div"); holder.className = "model";
     element.append(holder, close);
@@ -352,12 +396,29 @@ function showStage(live = null) {
   }
   for (const item of stage.items) if (!panels.has(item.id)) panels.set(item.id, makePanel(item));
   $("items").dataset.count = Math.min(stage.items.length, 4);
-  for (const { element, item } of panels.values()) {
-    if (item.kind === "chart") renderChart(element.querySelector("canvas"), item.data);
-    if (item.kind === "diagram") renderDiagram(element.querySelector("canvas"), item.data);
-  }
   $("stageEmpty").hidden = !!(stage.items.length || stage.strokes.length || live);
-  renderBoard($("board"), stage, live);
+  drawStage(live);
+}
+
+// Charts and diagrams draw themselves in over ENTRY_MS after they arrive; strokes from others replay at drawing speed.
+// One frame loop runs only while something is still moving.
+const ENTRY_MS = { chart: 1300, diagram: 1500 };
+let frameRequested = false;
+function drawStage(live = null) {
+  const now = performance.now();
+  let moving = false;
+  for (const { element, item, born } of panels.values()) {
+    if (!(item.kind in ENTRY_MS)) continue;
+    const t = STILL ? 1 : Math.min(1, (now - born) / ENTRY_MS[item.kind]);
+    moving ||= t < 1;
+    (item.kind === "chart" ? renderChart : renderDiagram)(element.querySelector("canvas"), item.data, t);
+  }
+  renderBoard($("board"), state.stage, live);
+  moving ||= state.stage.strokes.some(strokeDrawing);
+  if (moving && !frameRequested) {
+    frameRequested = true;
+    requestAnimationFrame(() => { frameRequested = false; if (state.stage.open) drawStage(); });
+  }
 }
 $("stageButton").onclick = () => (state.joined ? send({ type: "stage", action: "open", open: !state.stage.open }) : (state.stage.open = !state.stage.open, showStage()));
 $("closeStage").onclick = () => send({ type: "stage", action: "open", open: false });

@@ -19,6 +19,8 @@ async def main():
             m = json.loads(raw); kind = m["type"]; t = time.time() - t0
             if kind == "line": last_line = time.time(); print(f"{t:6.1f}  {m['line']['text']}")
             elif kind == "wake": wakes += 1; print(f"{t:6.1f}      * wake {m['kind']} p={m['p']} (+{time.time()-last_line:.2f}s after transcript)")
+            elif kind == "agent" and m.get("lead_in"): print(f"{t:6.1f}      ~ lead-in: {m['lead_in']}")
+            elif kind == "agent" and m.get("yielded"): print(f"{t:6.1f}      ~ someone carried on: waiting for them to finish")
             elif kind == "agent" and m["state"] == "speaking": print(f"{t:6.1f}      . first audio {m.get('latency_ms')} ms after wake")
             elif kind == "agent" and m.get("passed"): print(f"{t:6.1f}      . stayed silent")
             elif kind == "said": spoke += 1; print(f"{t:6.1f}      > {m['text']}")

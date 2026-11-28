@@ -212,6 +212,10 @@ class OpenAIAgentLink(AgentLink):
                     if self.first_audio_ms is None:
                         self.first_audio_ms = int((now - self.turn_started) * 1000)
                     if not self.turn_spoke:
+                        await self.take_floor(self.turn_kind)    # wait for a pause, then a polite lead-in
+                        if not self.voice_allowed or self.turn_open_since == 0:
+                            continue                              # someone talked over the lead-in: the turn is over
+                        self.turn_open_since = time.time()
                         self.turn_spoke = True
                         await self.emit({"type": "agent", "state": "speaking", "kind": self.turn_kind, "latency_ms": self.first_audio_ms})
                     self.speaking_until = max(now, self.speaking_until) + len(pcm) / 2 / self.output_rate
@@ -264,6 +268,15 @@ class OpenAIAgentLink(AgentLink):
             await self._ask_for_response()          # the model continues with the tool results
             return
         asyncio.create_task(self._finish_turn(self.turn_number))
+
+    async def interrupt(self):
+        socket = self.socket
+        await super().interrupt()
+        if socket is not None:
+            try:
+                await socket.send(json.dumps({"type": "response.cancel"}))      # stop generating the rest
+            except Exception:
+                pass
 
     async def close(self):
         self.keep_open = False

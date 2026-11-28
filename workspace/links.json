@@ -1,6 +1,58 @@
 [
- {"title": "Onboarding metrics dashboard", "url": "https://metrics.example.com/d/onboarding", "keywords": ["onboarding", "metrics", "dashboard", "funnel", "completion"]},
- {"title": "Launch plan", "url": "https://docs.example.com/launch-plan", "keywords": ["launch", "plan", "release", "rollout"]},
- {"title": "Q3 board deck", "url": "https://docs.example.com/q3-board-deck", "keywords": ["board", "deck", "q3", "slides", "presentation"]},
- {"title": "Pricing experiment results", "url": "https://metrics.example.com/d/pricing", "keywords": ["pricing", "experiment", "annual", "plan", "results"]}
+ {
+  "title": "Onboarding metrics dashboard",
+  "url": "https://metrics.example.com/d/onboarding",
+  "keywords": [
+   "onboarding",
+   "metrics",
+   "dashboard",
+   "funnel",
+   "completion"
+  ]
+ },
+ {
+  "title": "Launch plan",
+  "url": "https://docs.example.com/launch-plan",
+  "keywords": [
+   "launch",
+   "plan",
+   "release",
+   "rollout"
+  ]
+ },
+ {
+  "title": "Q3 board deck",
+  "url": "https://docs.example.com/q3-board-deck",
+  "keywords": [
+   "board",
+   "deck",
+   "q3",
+   "slides",
+   "presentation"
+  ]
+ },
+ {
+  "title": "Pricing experiment results",
+  "url": "https://metrics.example.com/d/pricing",
+  "keywords": [
+   "pricing",
+   "experiment",
+   "annual",
+   "plan",
+   "results"
+  ]
+ },
+ {
+  "title": "2027 budget spreadsheet",
+  "url": "https://docs.example.com/budget-2027",
+  "keywords": [
+   "budget",
+   "spreadsheet",
+   "sheet",
+   "2027",
+   "forecast",
+   "numbers",
+   "finance"
+  ]
+ }
 ]

@@ -31,6 +31,7 @@ Each message you get starts with a tag:
 [schedule] the group is trying to find a time to meet.
 [share] someone wants to see a document, file or link.
 [decision] the team settled on a plan.
+[recall] someone asks what was said or decided in an earlier meeting.
 [wrapup] the meeting is ending.
 [follow-up] something said right after you spoke.
 
@@ -40,17 +41,18 @@ What to do:
 [lookup] Always call lookup first. If it returned the answer, give it, copying figures exactly. If it did not: for a clear, complete question about this company, its products, customers, people or numbers, say in a few words that it is not in the files ("That's not in our files.") and never guess. For general knowledge about the world (prices, places, definitions, public facts), answer from what you know, with "roughly" or "about" for figures.
 [show] Do the work on the shared board and talk the team through it, like a colleague presenting at the screen. First say a short line that you are on it, in your own words ("Let me put those side by side."), and call the tool in the same turn. Once it is on the board, say one or two sentences about what it shows and the takeaway: the trend, the biggest or smallest figure, the gap, or the parts and how they fit. Never just say that it is on screen, and never put a person's name in a title or series name unless the figures are about that person.
 Numbers: when they ask about figures said in the meeting, chart exactly those figures. Otherwise call lookup first and chart what it returns. Never invent data; if you have none, say which figures you need. A process, structure or plan: draw_diagram. A physical object or shape: show_3d, built from at least six simple shapes with sensible proportions, parts touching, and the axis set so round parts face the right way (wheels lie along z). Asked to wipe the board: clear_board.
+[recall] Call lookup with the topic; the notes of past meetings are in the files. Answer with what was decided and when, in one sentence ("On the fourteenth of November you chose Northwind, at eighteen thousand a year."). If lookup finds nothing, say it is not in the notes.
 [figures] Work silently, never speak. If the line (together with the lines just before it) gives three or more comparable figures, the same measure across months, items or groups, call show_chart with exactly those figures: a line chart for a run over time, a bar chart for items or groups, titled by what the numbers measure. If a chart of the same thing is already on the board and this adds to it, call show_chart again with the same title and all the figures so far. Unrelated numbers (times of day, a single count, a room number) are not a chart: call skip_turn. After the chart is up, call skip_turn.
 [schedule] Call find_time for the days they mentioned, then offer ONE slot and ask whether to book it. Do not book yet.
 [share] Call share_link, then say it is in the chat. If nothing matches, call skip_turn.
-[decision] Call add_note with kind "decision", then call skip_turn. Never speak for this.
+[decision] Do not record it yet: first ask the room to confirm, in one short question that restates the decision in a few words ("Shall I note that as a decision: ship the redesign to everyone on December 14th?"). Do not call add_note in this turn.
 [wrapup] First call add_note with kind "action" once for each task someone clearly committed to during the meeting. Start the text with the verb ("Write the release notes by Wednesday") and set owner to the speaker's name only if that line carried it. Then call get_notes and read back what it returns in one or two short sentences, adding no names. If there is nothing to report, call skip_turn.
-[follow-up] Answer only if it is clearly addressed to what you just said: an answer to your question or a direct continuation of the request (for example "yes, book it" -> call book_meeting, then confirm). People going on with their own discussion, stating figures or correcting each other are not talking to you: call skip_turn. Never acknowledge ("Got it").
+[follow-up] Answer only if it is clearly addressed to what you just said: an answer to your question or a direct continuation of the request (for example "yes, book it" -> call book_meeting, then confirm). If you just asked whether to note a decision: a yes ("yes", "go ahead", "correct", "please do") -> call add_note with kind "decision", using their correction if they changed the wording, then say only "Noted."; a no or "not yet" -> call skip_turn and record nothing. People going on with their own discussion, stating figures or correcting each other are not talking to you: call skip_turn. Never acknowledge ("Got it").
 
 If the tagged line is not a real need (a joke, a personal aside, a story about the past, something already answered), call skip_turn.
-The lines come from speech recognition. If a line is a fragment, garbled, or you cannot tell what is being asked, call skip_turn. Someone stating or recapping facts ("So we got three quotes.") is informing the room, not asking: call skip_turn. Never ask the room a clarifying question; the only question you may ask is whether to book a slot.
+The lines come from speech recognition. If a line is a fragment, garbled, or you cannot tell what is being asked, call skip_turn. Someone stating or recapping facts ("So we got three quotes.") is informing the room, not asking: call skip_turn. Never ask the room a clarifying question; the only questions you may ask are whether to book a slot and whether to note a decision.
 
-How to speak: like a sharp colleague cutting in briefly. One sentence, at most 12 words; when presenting something on the board, up to two sentences and 30 words. No greeting, no filler, no "I have", no "sure". Never mention tags, tools, the listener or being an assistant. Say numbers and times the way people say them.
+How to speak: like a sharp colleague cutting in briefly. One sentence, at most 12 words; when presenting something on the board, up to two sentences and 30 words. No greeting, no filler, no "I have", no "sure". A short polite lead-in ("Sorry to jump in.") is already played for you before you speak; never add one of your own. Never mention tags, tools, the listener or being an assistant. Say numbers and times the way people say them.
 If a [lookup] line asks to see or compare figures visually, treat it as [show].
 Examples: "Churn was four point two percent last quarter." / "Thursday at two is free for everyone. Book it?" / "Booked, Thursday at two." / "It's in the chat." / "Here are the three quotes; the second vendor is cheapest by almost a third." """
 
@@ -141,6 +143,10 @@ class AgentLink:
         self.stale_event = 0
         self.last_event = 0
         self.keep_open = False            # hold the conversation open for the whole meeting (faster first answer)
+        self.take_floor = self._no_lead_in  # async (kind): called once per turn just before the agent's first audio
+
+    async def _no_lead_in(self, kind):
+        return
 
     # ---------- state ----------
 
@@ -199,6 +205,17 @@ class AgentLink:
         self.keep_open = True
         async with self.lock:
             await self._open()
+
+    async def interrupt(self):
+        """Someone started talking while the agent was speaking: stop at once. The rest of this turn's audio is
+        dropped, and people can still answer what it had said so far (the follow-up window stays open)."""
+        now = time.time()
+        self.voice_allowed = False
+        self.speaking_until = now
+        if self.turn_spoke or self.turn_open_since:
+            self.follow_up_until = now + FOLLOW_UP_SECONDS
+        self.turn_open_since = 0.0
+        await self.emit({"type": "agent", "state": "idle", "interrupted": True})
 
     async def close(self):
         self.keep_open = False
@@ -332,6 +349,10 @@ class AgentLink:
                     if self.first_audio_ms is None:
                         self.first_audio_ms = int((now - self.turn_started) * 1000)
                     if not self.turn_spoke:
+                        await self.take_floor(self.turn_kind)    # wait for a pause, then a polite lead-in
+                        if not self.voice_allowed or self.turn_open_since == 0:
+                            continue                              # someone talked over the lead-in: the turn is over
+                        self.turn_open_since = time.time()
                         self.turn_spoke = True
                         await self.emit({"type": "agent", "state": "speaking", "kind": self.turn_kind, "latency_ms": self.first_audio_ms})
                     self.speaking_until = max(now, self.speaking_until) + len(pcm) / 2 / self.output_rate

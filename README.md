@@ -18,6 +18,21 @@ meeting times, shares links, records decisions, and reads back the notes at the 
 
 The first start creates the agent in your ElevenLabs account (prompt and tools are in `server/agent.py`).
 
+## The app
+
+The meeting room is a React app in `frontend/` (Vite, Motion for transitions, react-three-fiber for 3D models,
+perfect-freehand for the whiteboard). Build it once, and the server serves it; without a build it falls back to
+the original page in `web/`.
+
+```
+cd frontend
+npm install
+npm run build
+```
+
+While working on it, `npm run dev` serves it with hot reload at http://localhost:5173 (the API and meeting
+socket are proxied to the server on port 8100).
+
 ## Make it yours
 
 - `workspace/*.md` – what the agent can look up.
@@ -29,3 +44,6 @@ The first start creates the agent in your ElevenLabs account (prompt and tools a
 
 `.venv\Scripts\python tools\eval_gate.py` runs the scripted meeting (with trap lines) through the gate and
 reports hits, misses and wrong wake-ups. `tools\make_meeting.py` records that meeting with ElevenLabs voices.
+
+`tools/demo_script.py` is a 15-line demo meeting that triggers every responsibility once. Read it aloud, or set
+`MEETING_SCRIPT=demo_script` to check it with `eval_gate.py` or record it to `media/demo.wav` with `make_meeting.py`.

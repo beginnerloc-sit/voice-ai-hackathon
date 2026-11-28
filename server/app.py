@@ -9,6 +9,8 @@
 # Acting:   the voice agent answers out loud and uses its tools (stage: chart / whiteboard / 3D, calendar, notes, links)
 
 import asyncio
+import collections
+import difflib
 import re
 import json
 import os
@@ -38,11 +40,15 @@ from agent import AgentLink                                # noqa: E402
 from stt import SttStream                                  # noqa: E402
 from openai_voice import OpenAIAgentLink, OpenAIStt        # noqa: E402
 from tools import Workspace, DATA                          # noqa: E402
+from lead_in import LeadIns                                 # noqa: E402
 
 MEDIA = os.path.join(ROOT, "media")
 CONFIG_FILE = os.path.join(DATA, "config.json")
+SUMMARIES = os.path.join(DATA, "summaries")   # the dashboard of the latest meeting
+MEMORY = os.path.join(DATA, "memory")         # decisions and tasks of past meetings, which the agent can look up
 RUNS = os.path.join(DATA, "runs")       # every meeting is saved here and can be replayed without calling any service
 AUDIO_MEETING, AUDIO_AGENT = 1, 2
+AUDIO_VOICE_FIRST = 10          # each person's relayed voice gets its own audio tag from here on
 AGENT_NAME = os.environ.get("AGENT_NAME", "Cue")
 RECENT_STEPS = 8
 
@@ -53,7 +59,8 @@ DEFAULT_CONFIG = {
         {"kind": "figures", "speak": False, "text": "Notify me when someone reports results with several figures."},
         {"kind": "schedule", "speak": True, "text": "Notify me when the group is trying to find a time for a future meeting."},
         {"kind": "share", "speak": True, "text": "Notify me when someone asks to see or be sent a document, file or link."},
-        {"kind": "decision", "speak": False, "text": "Notify me when a plan is confirmed and settled."},
+        {"kind": "decision", "speak": True, "text": "Notify me when a plan is confirmed and settled."},
+        {"kind": "recall", "speak": True, "text": "Notify me when someone asks what was said or decided in an earlier meeting."},
         {"kind": "wrapup", "speak": True, "text": "Notify me when someone thanks everyone and closes the meeting."},
     ],
     "settings": {"threshold": 0.15, "minimum_probability": 0.6, "quiet_steps": 3, "baseline_mode": 0, "winner_share": 1},
@@ -129,7 +136,15 @@ def forget_handled(gate, keep=0, step=None):
     gate.handled_at = gate.steps_done
 
 
-HOLD_SECONDS = float(os.environ.get("WAKE_HOLD_SECONDS", "0.7"))   # how long a wake waits to be sure the speaker has finished
+DANGLING_WORDS = {"a", "an", "the", "of", "to", "for", "with", "and", "or", "but", "from", "my", "our", "your", "their"}
+FLOOR_WAIT_SECONDS = 8      # the longest the agent waits for someone who carried on after its lead-in
+LEAD_IN_WAIT_SECONDS = 3    # the longest it waits for a pause before asking for the floor anyway
+SKETCH_LIMIT_BYTES = 3_000_000   # the shared whiteboard scene is capped at about 3 MB
+ECHO_WINDOW_SECONDS = 2.5   # a line from another microphone this soon after, with nearly the same words, is an echo
+PRE_ROLL_CHUNKS = 8         # 0.8 s of a person's muted mic kept, so an interruption is transcribed from its start
+MIC_ECHO_SECONDS = 0.35     # microphones stay muted this long after the agent's audio ends (its echo in the room)
+BEAT_SECONDS = 0.6          # after "Mind if I jump in?", how long it listens for someone carrying on
+HOLD_SECONDS = float(os.environ.get("WAKE_HOLD_SECONDS", "0.5"))   # how long a wake waits to be sure the speaker has finished
 
 
 NUMBER = re.compile(r"\d[\d,.]*|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion)\b", re.I)
@@ -140,7 +155,7 @@ def count_numbers(text):
 
 
 def empty_stage():
-    return {"open": False, "strokes": [], "items": []}
+    return {"open": False, "strokes": [], "items": [], "sketch": []}
 
 
 class Meeting:
@@ -153,6 +168,18 @@ class Meeting:
         self.workspace = Workspace()
         link = OpenAIAgentLink if provider() == "openai" else AgentLink
         self.agent = link(self.workspace, self.broadcast, self.broadcast_agent_audio, heard=self.heard_lines)
+        self.agent.take_floor = self.take_floor
+        self.lead_ins = LeadIns()
+        self.lead_in_said = ""            # the lead-in just spoken, put in front of the agent's next line in the transcript
+        self.lead_in_task = None
+        self.recent_finals = []           # (time, speaker key, words) of the last few seconds, to spot echoes
+        self.moments = []                 # the important moments of this meeting, in order
+        self.said_log = []                # what the agent said: {text, after (line id), at}
+        self.started_at = 0.0
+        self.last_wake = None             # {kind, line} of the latest wake, to describe the moment that follows
+        self.cast = []                    # a recording's script: [{speaker, text, start, end}] (media/<name>.json)
+        self.muted_audio = {}             # person id -> the last moments of their mic while it was muted for the agent
+        self.last_voice_at = 0.0          # when speech-to-text last heard anyone
         self.gate = None
         self.listeners = {}               # speaker key -> speech-to-text stream
         self.starting = set()
@@ -228,7 +255,14 @@ class Meeting:
         kind = message.get("type")
         if kind == "said":
             self.spoke += 1
-        elif kind == "card":
+            if self.lead_in_said and message.get("kind") != "pass":
+                message = {**message, "text": self.lead_in_said + " " + message["text"]}
+                self.lead_in_said = ""
+                self.lead_in_task = None
+        elif kind == "agent" and message.get("passed") and (self.lead_in_said or self.lead_in_task is not None):
+            asyncio.create_task(self._nothing_to_add())
+        moment = self._moment_for(message) if kind in ("wake", "said", "card") else None
+        if kind == "card":
             message = self._apply_card(message["card"])
         text = json.dumps(message)
         self._record(0, text.encode("utf8"))
@@ -237,6 +271,98 @@ class Meeting:
                 await client.send_text(text)
             except Exception:
                 self.clients.discard(client)
+        if moment is not None:
+            self.moments.append(moment)
+            await self.broadcast({"type": "moment", "moment": moment})
+
+    # ---------- important moments ----------
+
+    SAID_MOMENTS = {"lookup": "Stepped in with an answer", "recall": "Recalled a past meeting", "share": "Shared a document",
+                    "wrapup": "Summed up the meeting"}
+    CARD_MOMENTS = {"chart": "Put a chart on the board", "diagram": "Drew a diagram", "model": "Built a 3D model", "event": "Booked a meeting"}
+
+    def _moment_for(self, message):
+        """The moments worth remembering: the agent stepping in, decisions, tasks, visuals and bookings."""
+        kind, title, text, what = message.get("type"), None, "", ""
+        if kind == "wake":
+            self.last_wake = {"kind": message.get("kind"), "line": message.get("line")}
+        elif kind == "said" and message.get("kind") != "pass":
+            self.said_log.append({"text": message["text"], "after": self.lines[-1]["id"] if self.lines else 0, "at": time.time() - self.started_at})
+            what = message.get("kind") or ""
+            title, text = self.SAID_MOMENTS.get(what), message["text"]
+        elif kind == "card":
+            card = message["card"]
+            what = card.get("kind") or ""
+            if what == "note":
+                what = "action" if card.get("note_kind") == "action" else "decision"
+                title, text = ("Task noted" if what == "action" else "Decision recorded"), card.get("text", "")
+                if what == "action" and card.get("owner"):
+                    text = card["owner"] + ": " + text
+            elif what in self.CARD_MOMENTS:
+                title = self.CARD_MOMENTS[what]
+                text = card.get("title") or (card.get("data") or {}).get("title") or ""
+        if title is None or not self.started_at:
+            return None
+        return {"id": uuid.uuid4().hex[:8], "kind": what, "title": title, "text": str(text)[:240],
+                "at": round(time.time() - self.started_at, 1), "line": (self.last_wake or {}).get("line")}
+
+    # ---------- the summary of a meeting (the dashboard) ----------
+
+    def summary(self):
+        """Everything worth knowing about the meeting, for the dashboard shown when it ends."""
+        notes = self.workspace.snapshot().get("notes", [])
+        talk = {}
+        for line in self.lines:
+            person = talk.setdefault(line.get("speaker") or "Someone", {"lines": 0, "words": 0})
+            person["lines"] += 1
+            person["words"] += len(line["text"].split())
+        total = sum(person["words"] for person in talk.values()) or 1
+        people = [{"name": name, **numbers, "share": round(numbers["words"] / total, 3)} for name, numbers in talk.items()]
+        people.sort(key=lambda person: -person["words"])
+        ended = self.lines[-1]["at"] if self.lines else time.time()
+        return {
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(self.started_at)),
+            "duration_seconds": int(max(0, max(ended, time.time() if self.source else ended) - self.started_at)),
+            "people": people,
+            "decisions": [note for note in notes if note["kind"] == "decision"],
+            "actions": [note for note in notes if note["kind"] == "action"],
+            "moments": self.moments,
+            "stepped_in": len(self.said_log),
+            "board": self.stage.get("items", []),
+            "lines": self.lines[-400:],
+            "said": self.said_log,
+            "agent_name": AGENT_NAME,
+        }
+
+    def _finish_meeting(self):
+        """Save the summary of the meeting that is ending, and remember its decisions and tasks for later meetings."""
+        if self.source not in ("live", "file") or not self.lines:
+            return
+        summary = self.summary()
+        os.makedirs(SUMMARIES, exist_ok=True)
+        with open(os.path.join(SUMMARIES, "latest.json"), "w", encoding="utf8") as file:
+            json.dump(summary, file)
+        if self.source == "live" and (summary["decisions"] or summary["actions"]):
+            os.makedirs(MEMORY, exist_ok=True)
+            day = time.strftime("%d %B %Y", time.localtime(self.started_at)).lstrip("0")
+            with open(os.path.join(MEMORY, time.strftime("%Y%m%d-%H%M%S", time.localtime(self.started_at)) + ".md"), "w", encoding="utf8") as file:
+                for note in summary["decisions"]:
+                    file.write(f"- Meeting on {day}: the team decided: {note['text']}\n")
+                for note in summary["actions"]:
+                    file.write(f"- Meeting on {day}: task{' for ' + note['owner'] if note.get('owner') else ''}: {note['text']}\n")
+
+    def _cast_speaker(self, text):
+        """Who said this line of a recording, by matching it to the recording's script."""
+        words = re.findall(r"[a-z0-9']+", text.lower())
+        best, best_score = "", 0.45
+        for entry in self.cast:
+            script = re.findall(r"[a-z0-9']+", entry["text"].lower())
+            score = difflib.SequenceMatcher(None, words, script).ratio()
+            if len(words) >= 3 and " ".join(words) in " ".join(script):
+                score = max(score, 0.9)
+            if score > best_score:
+                best, best_score = entry["speaker"], score
+        return best
 
     def _apply_card(self, card):
         """Something the agent did. Visuals go on the shared stage, links go in the chat, the rest to the side panels."""
@@ -274,10 +400,12 @@ class Meeting:
         return {"type": "status", "gate": holder["listener"] is not None, "gate_error": holder["listener_error"],
                 "voice": key and holder["agent_ready"], "provider": provider(), "agent_name": AGENT_NAME,
                 "voice_error": holder["agent_error"] if key else "Add OPENAI_API_KEY or ELEVENLABS_API_KEY to .env",
-                "source": self.source, "agent": self.agent.state(), "people": len(self.people), "saved_run": self.last_run() is not None}
+                "source": self.source, "agent": self.agent.state(), "people": len(self.people), "saved_run": self.last_run() is not None,
+                "has_summary": os.path.exists(os.path.join(SUMMARIES, "latest.json"))}
 
     def snapshot(self):
         return {"type": "snapshot", "lines": self.lines[-200:], "chat": self.chat[-100:], "stage": self.stage,
+                "moments": self.moments, "said": self.said_log, "cast": sorted({entry["speaker"] for entry in self.cast}, key=[entry["speaker"] for entry in self.cast].index),
                 "people": list(self.people.values()), **self.workspace.snapshot()}
 
     # ---------- meeting lifecycle ----------
@@ -302,6 +430,8 @@ class Meeting:
         self.workspace.new_meeting()
         self.lines, self.chat, self.stage, self.fragments = [], [], empty_stage(), {}
         self.heard = self.spoke = 0
+        self.moments, self.said_log, self.last_wake, self.cast = [], [], None, []
+        self.started_at = time.time()
         self.source = source
         self._open_tape()
         # An idle OpenAI Realtime session is free, so it stays connected. The ElevenLabs agent is billed per minute,
@@ -314,6 +444,10 @@ class Meeting:
         await self.broadcast(self.status())
 
     async def stop(self, quiet=False):
+        try:
+            self._finish_meeting()
+        except Exception as problem:
+            print("Could not save the meeting summary:", problem, flush=True)
         if self.player is not None and self.player is not asyncio.current_task():
             self.player.cancel()
         self.player = None
@@ -334,14 +468,17 @@ class Meeting:
 
     # ---------- people ----------
 
-    async def join(self, client, name):
+    async def join(self, client, name, mic=True, camera=True):
         if client in self.people:
             return
         if self.source in (None, "replay"):
             await self.start("live")
             if self.source != "live":
                 return
-        person = {"id": uuid.uuid4().hex[:8], "name": (name or "Guest").strip()[:24] or "Guest"}
+        taken = {other.get("voice") for other in self.people.values()}
+        voice = next(slot for slot in range(AUDIO_VOICE_FIRST, 256) if slot not in taken)
+        person = {"id": uuid.uuid4().hex[:8], "name": (name or "Guest").strip()[:24] or "Guest", "voice": voice,
+                  "mic": bool(mic), "camera": bool(camera)}
         others = list(self.people.values())
         self.people[client] = person
         await self.send(client, {"type": "welcome", "you": person, "peers": others, **{k: v for k, v in self.snapshot().items() if k != "type"}})
@@ -397,21 +534,71 @@ class Meeting:
             self.stage["strokes"].append({"color": str(stroke.get("color", "#7c9cff"))[:9], "width": float(stroke.get("width", 3)), "points": points})
             self.stage["open"] = True
             return await self.broadcast({"type": "stroke", "stroke": self.stage["strokes"][-1], "by": person["id"]})
+        elif action == "sketch" and isinstance(message.get("elements"), list):
+            # The shared whiteboard (Excalidraw). Each browser sends its whole scene; elements are merged by id,
+            # keeping the newer version of each, so two people drawing at once both keep their work.
+            merged = {element.get("id"): element for element in self.stage.get("sketch", []) if isinstance(element, dict)}
+            for element in message["elements"][:5000]:
+                if not isinstance(element, dict) or not element.get("id"):
+                    continue
+                current = merged.get(element["id"])
+                if current is None or element.get("version", 0) >= current.get("version", 0):
+                    merged[element["id"]] = element
+            if len(json.dumps(list(merged.values()))) > SKETCH_LIMIT_BYTES:
+                return
+            self.stage["sketch"] = list(merged.values())
+            for other in list(self.people):
+                if other is not client:
+                    await self.send(other, {"type": "sketch", "elements": message["elements"][:5000], "by": person["id"]})
+            return
         elif action == "clear":
-            self.stage["strokes"], self.stage["items"] = [], []
+            self.stage["strokes"], self.stage["items"], self.stage["sketch"] = [], [], []
         else:
             return
         await self.broadcast({"type": "stage", "stage": self.stage, "by": person["name"]})
 
     # ---------- hearing ----------
 
+    async def set_media(self, client, data):
+        """Someone muted or unmuted, or turned their camera off or on: everyone's tile for them shows it."""
+        person = self.people.get(client)
+        if person is None:
+            return
+        for key in ("mic", "camera"):
+            if key in data:
+                person[key] = bool(data[key])
+        if not person["mic"]:
+            self.muted_audio.pop(person["id"], None)
+        await self.broadcast({"type": "peer_update", "peer": person})
+
+    async def relay_voice(self, client, pcm):
+        """Pass a person's microphone on to everyone else in the room. Calls between browsers often cannot connect
+        (blocked UDP, strict NAT, no relay server), but this socket always works, so voices travel this way."""
+        person = self.people.get(client)
+        if person is None or not pcm or not person.get("mic", True):      # a muted person is never relayed
+            return
+        frame = struct.pack("<BI", person["voice"], 16000) + pcm
+        for other in list(self.people):
+            if other is client:
+                continue
+            try:
+                await other.send_bytes(frame)
+            except Exception:
+                pass
+
     def feed_microphone(self, client, pcm):
         person = self.people.get(client)
-        if person is None or self.source != "live" or not provider_key():
-            return
+        if person is None or self.source != "live" or not provider_key() or not person.get("mic", True):
+            return                                                         # a muted person is never transcribed
         # While the agent talks, microphones would hear it back through the speakers: send silence instead.
+        # The real audio is kept for a moment, so if this person is talking over the agent, their first words
+        # can still be transcribed after the agent stops (see barge_in).
         if time.time() < self.agent.speaking_until + 0.35:
+            kept = self.muted_audio.setdefault(person["id"], collections.deque(maxlen=PRE_ROLL_CHUNKS))
+            kept.append(pcm)
             pcm = bytes(len(pcm))
+        else:
+            self.muted_audio.pop(person["id"], None)
         stream = self.listeners.get(person["id"])
         if stream is not None:
             stream.feed(pcm)
@@ -424,9 +611,12 @@ class Meeting:
         name = person["name"]
 
         async def on_partial(text):
+            if len(text.strip()) > 1:
+                self.last_voice_at = time.time()
             await self.broadcast({"type": "partial", "text": text, "speaker": name, "id": key})
 
         async def on_final(text):
+            self.last_voice_at = time.time()
             await self.on_final(text, speaker=name, key=key)
 
         try:
@@ -451,15 +641,35 @@ class Meeting:
             return await self.stop()
         chunk, position, silence = 1600, 0, bytes(3200)
         next_tick = time.time()
+        # A recording made by tools/make_meeting.py comes with its script: who says what, and when.
+        try:
+            with open(os.path.join(MEDIA, os.path.splitext(os.path.basename(name))[0] + ".json"), encoding="utf8") as file:
+                self.cast = json.load(file)["lines"]
+        except Exception:
+            self.cast = []
+        if self.cast:
+            await self.broadcast(self.snapshot())
+        talking = None
+
+        def between_lines(at):
+            # Pause only in a gap between lines (the next half second is quiet). Pausing mid-sentence would make
+            # speech-to-text end the line there and the rest would arrive as a separate, meaningless line.
+            ahead = samples[at:at + 8000].astype(numpy.int32)
+            return len(ahead) == 0 or all(numpy.abs(ahead[i:i + 800]).mean() < 300 for i in range(0, len(ahead), 800))
+
         while position < len(samples):
             next_tick += 0.1
-            if self.agent.speaking or (self.agent.busy and self.agent.turn_kind != "follow-up"):
+            if (self.agent.speaking or (self.agent.busy and self.agent.turn_kind != "follow-up")) and between_lines(position):
                 stream.feed(silence)
             else:
                 piece = samples[position:position + chunk].tobytes()
                 position += chunk
                 stream.feed(piece)
                 await self.broadcast_audio(AUDIO_MEETING, piece, 16000)
+                now_talking = next((entry["speaker"] for entry in self.cast if entry["start"] <= position / 16000 < entry["end"]), None)
+                if now_talking != talking:
+                    talking = now_talking
+                    await self.broadcast({"type": "speaker", "name": talking})
             await asyncio.sleep(max(0.0, next_tick - time.time()))
         for _ in range(25):
             stream.feed(silence)
@@ -473,6 +683,122 @@ class Meeting:
         await self.broadcast({"type": "error", "message": message})
 
     # ---------- what was said ----------
+
+    # ---------- taking the floor politely ----------
+    # When the gate wakes for something the agent should say, it asks for the floor at once ("Mind if I jump in?")
+    # while the model is still preparing the answer, so the lead-in covers the model's thinking time. If someone
+    # carries on talking after the lead-in, the answer waits until they finish. If the model then has nothing to
+    # add, it says "Actually, never mind." A follow-up (someone answering the agent) gets no lead-in.
+
+    def _someone_talking(self, since=None):
+        """Words are arriving from someone's microphone now (or, with `since`, arrived after that moment).
+        Based on transcribed words, not raw voice activity, so room noise and a second laptop's echo don't count."""
+        if since is not None:
+            return self.last_voice_at > since
+        return time.time() - self.last_voice_at < 0.6
+
+    async def _wait_for_quiet(self, limit=FLOOR_WAIT_SECONDS):
+        started = time.time()
+        while self._someone_talking() and time.time() - started < limit:
+            await asyncio.sleep(0.05)
+        return time.time() - started
+
+    def ask_for_floor(self, kind):
+        """Start the lead-in for a turn the agent will speak in. Runs alongside the model."""
+        if self.lead_in_task is not None and not self.lead_in_task.done():
+            self.lead_in_task.cancel()
+        self.lead_in_said = ""
+        self.lead_in_task = asyncio.create_task(self._lead_in(kind))
+
+    async def _lead_in(self, kind):
+        waited = await self._wait_for_quiet(LEAD_IN_WAIT_SECONDS)
+        clip = self.lead_ins.next(kind)
+        if clip is None:
+            return
+        phrase, pcm, rate = clip
+        await self._play(pcm, rate)
+        self.lead_in_said = phrase
+        await self.broadcast({"type": "agent", "state": "speaking", "kind": kind, "lead_in": phrase})
+        print(f"Floor [{kind}]: waited {waited:.1f}s for a pause, then {phrase!r}", flush=True)
+
+    async def _play(self, pcm, rate):
+        self.agent.speaking_until = max(time.time(), self.agent.speaking_until) + len(pcm) / 2 / rate
+        await self.broadcast_agent_audio(pcm, rate)
+
+    async def take_floor(self, kind):
+        """Called just before the agent's first audio of a turn."""
+        if kind == "follow-up":
+            return
+        task = self.lead_in_task
+        if task is not None:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        if not self.lead_in_said:
+            return
+        # A beat after the lead-in: if someone carries on talking, let them finish before answering.
+        heard_from = self.agent.speaking_until + MIC_ECHO_SECONDS
+        await asyncio.sleep(max(0.0, heard_from + BEAT_SECONDS - time.time()))
+        if self._someone_talking(since=heard_from):
+            await self.broadcast({"type": "agent", "state": "thinking", "kind": kind, "yielded": True})
+            waited = await self._wait_for_quiet()
+            print(f"Floor [{kind}]: someone carried on; let them finish ({waited:.1f}s)", flush=True)
+
+    async def barge_in(self, client):
+        """Someone started talking while the agent was speaking (detected in their browser). The agent stops
+        mid-sentence everywhere, and what that person was saying goes to speech-to-text from its first word."""
+        person = self.people.get(client)
+        speaking = time.time() < self.agent.speaking_until or (self.lead_in_task is not None and not self.lead_in_task.done())
+        if person is None or not speaking:
+            return
+        if self.lead_in_task is not None and not self.lead_in_task.done():
+            self.lead_in_task.cancel()
+        self.lead_in_task, self.lead_in_said = None, ""
+        await self.agent.interrupt()
+        await self.broadcast({"type": "agent_stop", "by": person["name"]})
+        stream = self.listeners.get(person["id"])
+        for pcm in self.muted_audio.pop(person["id"], []):
+            if stream is not None:
+                stream.feed(pcm)
+        print(f"Barge-in: {person['name']} started talking, the agent stopped", flush=True)
+
+    async def _nothing_to_add(self):
+        """The model passed after the lead-in was already said: take it back politely."""
+        task, self.lead_in_task = self.lead_in_task, None
+        if task is not None and not task.done():
+            task.cancel()                     # it had not spoken yet: nothing to take back
+            return
+        if not self.lead_in_said:
+            return
+        phrase = self.lead_in_said
+        self.lead_in_said = ""
+        clip = self.lead_ins.next("pass")
+        if clip is not None:
+            await self._play(clip[1], clip[2])
+            await self.broadcast({"type": "said", "text": phrase + " " + clip[0], "kind": "pass"})
+
+    def _is_echo(self, text, key):
+        """One person's voice coming out of another person's speakers is picked up by that second microphone and
+        transcribed again under the wrong name. Such a copy arrives within moments of the original from a different
+        microphone, with nearly the same words. The first one heard is kept; the copy is dropped."""
+        now = time.time()
+        words = re.findall(r"[a-z0-9']+", text.lower())
+        self.recent_finals = [entry for entry in self.recent_finals if now - entry[0] < ECHO_WINDOW_SECONDS]
+        echo = False
+        if len(words) >= 2:
+            for _, other_key, other_words in self.recent_finals:
+                if other_key == key:
+                    continue
+                shared = difflib.SequenceMatcher(None, words, other_words).ratio()
+                shorter = min(len(words), len(other_words))
+                inside = shorter >= 3 and (" ".join(words) in " ".join(other_words) or " ".join(other_words) in " ".join(words))
+                if shared >= 0.7 or inside:
+                    echo = True
+                    break
+        if not echo:
+            self.recent_finals.append((now, key, words))
+        return echo
 
     async def _keeps_talking(self, key):
         """A wake is held for a moment: if the same person carries on speaking, the sentence was not finished."""
@@ -489,9 +815,17 @@ class Meeting:
         # A sentence cut off by a short pause ("That was-") is held and joined to what that person says next.
         text = (self.fragments.pop(key, "") + " " + text).strip()
         words = len(text.split())
-        cut_off = text.endswith(("-", "—", "–")) or (words < 4 and not text.endswith((".", "?", "!")))
+        unpunctuated = not text.endswith((".", "?", "!"))
+        # "Can you show us a" — a pause before the key word. Nobody ends a sentence on "a", "the" or "of".
+        dangling = words > 0 and unpunctuated and text.split()[-1].lower().strip(",;:") in DANGLING_WORDS
+        cut_off = text.endswith(("-", "—", "–")) or (words < 4 and unpunctuated) or dangling
         if cut_off and words < 12 and not typed:
             self.fragments[key] = text.rstrip("-—– ")
+            return
+        if key == "recording" and self.cast and not speaker:
+            speaker = self._cast_speaker(text)
+        if not typed and self._is_echo(text, key):
+            print(f"Echo dropped ({speaker or key}): {text[:80]}", flush=True)
             return
         async with self.order:
             if self.gate is None:
@@ -532,6 +866,8 @@ class Meeting:
                     item = self.config["responsibilities"][wake["responsibility_index"]]
                     await self.broadcast({"type": "wake", "kind": item["kind"], "line": line["id"], "p": round(wake["probability"], 3)})
                     forget_handled(self.gate, before, step_before)
+                    if item.get("speak", True):
+                        self.ask_for_floor(item["kind"])          # the lead-in plays while the model thinks
                     await self.agent.engage(item["kind"], named, context, speak=bool(item.get("speak", True)))
                 elif self.agent.in_follow_up:
                     await self.agent.follow_up(named)
@@ -549,6 +885,9 @@ async def load_everything():
         from gate import ListenerModel
         holder["listener"] = await asyncio.to_thread(ListenerModel)
         print("Gate ready on", holder["listener"].device_name)
+        if provider_key():
+            await asyncio.to_thread(room.lead_ins.prepare, provider())
+            print("Lead-ins ready:", len(room.lead_ins.clips))
     except Exception as problem:
         holder["listener_error"] = str(problem)[:300]
         print("Could not load the gate:", problem)
@@ -585,6 +924,18 @@ async def always_fresh(request, call_next):
 @app.get("/api/status")
 async def api_status():
     return room.status()
+
+
+@app.get("/api/summary")
+async def api_summary():
+    """The meeting in progress, summed up so far; or the latest finished meeting."""
+    if room.source in ("live", "file") and room.lines:
+        return room.summary()
+    try:
+        with open(os.path.join(SUMMARIES, "latest.json"), encoding="utf8") as file:
+            return json.load(file)
+    except Exception:
+        return JSONResponse({"error": "No meeting yet."}, status_code=404)
 
 
 @app.get("/api/config")
@@ -624,13 +975,16 @@ async def socket(websocket: WebSocket):
                 break
             if message.get("bytes") is not None:
                 room.feed_microphone(websocket, message["bytes"])
+                await room.relay_voice(websocket, message["bytes"])
                 continue
             if message.get("text") is None:
                 continue
             data = json.loads(message["text"])
             kind = data.get("type", "")
             if kind == "join":
-                await room.join(websocket, str(data.get("name", "")))
+                await room.join(websocket, str(data.get("name", "")), mic=data.get("mic", True), camera=data.get("camera", True))
+            elif kind == "media":                      # someone muted/unmuted or turned their camera on/off
+                await room.set_media(websocket, data)
             elif kind == "leave":
                 await room.leave(websocket)
             elif kind == "rtc":
@@ -643,6 +997,8 @@ async def socket(websocket: WebSocket):
                 await room.start(str(data.get("source", "")), str(data.get("file", "")))
             elif kind == "stop":
                 await room.stop()
+            elif kind == "barge_in":                   # someone is talking over the agent
+                await room.barge_in(websocket)
     except WebSocketDisconnect:
         pass
     finally:
@@ -650,9 +1006,15 @@ async def socket(websocket: WebSocket):
         await room.leave(websocket)
 
 
+# The React app (frontend/, built with `npm run build`) when it has been built; otherwise the original page in web/.
+PAGE = os.path.join(ROOT, "frontend", "dist")
+if not os.path.exists(os.path.join(PAGE, "index.html")):
+    PAGE = os.path.join(ROOT, "web")
+
+
 @app.get("/")
 async def index():
-    return FileResponse(os.path.join(ROOT, "web", "index.html"))
+    return FileResponse(os.path.join(PAGE, "index.html"))
 
 
-app.mount("/", StaticFiles(directory=os.path.join(ROOT, "web")), name="web")
+app.mount("/", StaticFiles(directory=PAGE), name="web")
